@@ -1,0 +1,555 @@
+// defines.vh - 包含指令码定义的头文件
+`define ALU_ADD  4'b0000
+`define ALU_SUB  4'b0001
+`define ALU_AND  4'b0010
+`define ALU_OR   4'b0011
+`define ALU_XOR  4'b0100
+`define ALU_SLT  4'b0101
+`define ALU_SLL  4'b0110
+`define ALU_SRL  4'b0111
+`define ALU_SRA  4'b1000
+`define ALU_LUI  4'b1001
+`define ALU_NOR  4'b1010  
+`define ALU_XORI 4'b1011  
+`define ALU_SLTI 4'b1100
+
+`include "defines.v" 
+`timescale 1ns / 1ps
+
+// ============================================================================
+// 模块: MIPS_Pipeline_Top
+// 描述: 五级流水线CPU顶层模块
+// ============================================================================
+module MIPS_Pipeline_Top(
+    input  wire clk,
+    input  wire rst_n,
+    // 调试端口
+    output wire [31:0] debug_pc,
+    output wire [31:0] debug_result
+);
+
+    // ========================================================================
+    // 1. 内部连线定义 (Wires)
+    // ========================================================================
+    
+    // --- IF Stage Signals ---
+    wire [31:0] pc_next, pc_current, pc_plus4;
+    wire [31:0] instr;
+    wire        stall_PC, stall_IF_ID, flush_IF_ID;
+
+    // --- ID Stage Signals ---
+    wire [31:0] pc_id, instr_id;
+    wire [31:0] rd1_id, rd2_id, imm_ext_id;
+    wire [4:0]  rs_id, rt_id, rd_id;
+    wire [4:0]  shamt_id;
+    wire        reg_write_id, mem_to_reg_id, mem_write_id, alu_src_id, reg_dst_id;
+    wire [3:0]  alu_ctrl_id;
+    wire        branch_eq_id, branch_ne_id, jump_id;
+    wire        flush_ID_EX;
+    wire [31:0] jump_target;
+    wire        pc_src_branch;
+
+    // --- EX Stage Signals ---
+    wire [31:0] pc_ex, rd1_ex, rd2_ex, imm_ext_ex;
+    wire [4:0]  rs_ex, rt_ex, rd_addr_ex , rd_ex; // rd_addr_ex 是目标寄存器号(可能是rt或rd)
+    wire [4:0]  shamt_ex;
+    wire        reg_write_ex, mem_to_reg_ex, mem_write_ex, alu_src_ex, reg_dst_ex;
+    wire [3:0]  alu_ctrl_ex;
+    wire [31:0] alu_src_a_final, alu_src_b_final, alu_out_ex;
+    wire [31:0] write_data_mem_ex; // 这里的名字表示准备写入Memory的数据
+
+    // --- MEM Stage Signals ---
+    wire [31:0] pc_mem, alu_out_mem, write_data_mem_final;
+    wire [4:0]  rd_addr_mem;
+    wire        reg_write_mem, mem_to_reg_mem, mem_write_mem;
+    wire [31:0] mem_read_data;
+
+    // --- WB Stage Signals ---
+    wire [31:0] pc_wb, alu_out_wb, mem_data_wb, result_wb;
+    wire [4:0]  rd_addr_wb;
+    wire        reg_write_wb, mem_to_reg_wb;
+
+    // --- Hazard & Forwarding Signals ---
+    wire [1:0]  forward_a, forward_b;
+    wire        stall_pipeline;
+    reg [31:0] PC = 32'h00000000;
+    assign pc_current = PC;          
+    assign debug_pc = pc_current;    
+    assign debug_result = result_wb;
+
+    // ========================================================================
+    // 2. IF 阶段 (取指)
+    // ========================================================================
+
+    // PC 寄存器
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) PC <= 32'h0000_0000;
+        else if (!stall_PC) PC <= pc_next;
+    end
+
+    assign pc_plus4 = PC + 4;
+
+    // 指令存储器实例
+    InstructionMemory u_IMem (
+        .addr(PC),
+        .instr(instr)
+    );
+
+    // 下一条PC逻辑 (支持 Branch 和 Jump)
+    assign pc_next = (jump_id) ? jump_target :             // J指令
+                     (pc_src_branch) ? (pc_id + 4 + (imm_ext_id << 2)) : // BEQ/BNE跳转
+                     pc_plus4;                               // 正常顺序执行
+
+    // IF/ID 流水线寄存器
+    reg [31:0] if_id_pc, if_id_instr; // IF/ID pc寄存器和指令寄存器
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n || flush_IF_ID) begin //复位 或 收到冲刷信号
+            if_id_pc <= 0;
+            if_id_instr <= 0;
+        end else if (!stall_IF_ID) begin //没有暂停信号
+            if_id_pc <= PC;
+            if_id_instr <= instr;
+        end
+    end
+
+    // ========================================================================
+    // 3. ID 阶段 (译码)
+    // ========================================================================
+
+    assign pc_id = if_id_pc;
+    assign instr_id = if_id_instr;  //把IF/ID寄存器里的32位指令，赋值给ID阶段的instr_id信号
+    
+    assign rs_id = instr_id[25:21]; //源寄存器1（rs）的编号
+    assign rt_id = instr_id[20:16]; //源寄存器2（rt）的编号
+    assign rd_id = instr_id[15:11]; //目标寄存器（rd）的编号（仅R型指令用）
+    assign shamt_id = instr_id[10:6]; //移位量（shamt，仅移位指令用）
+    assign imm_ext_id = {{16{instr_id[15]}}, instr_id[15:0]}; 
+    //16位符号位加上16位低位拓展为32位立即数
+
+    wire branch_gtz_id, branch_lez_id; 
+
+    // 控制单元
+    ControlUnit u_Control (
+        .opcode(instr_id[31:26]), //区分指令的大类
+        .funct(instr_id[5:0]), //仅用于R型指令，在opcode=000000的前提下，区分具体的操作类型
+        .reg_write(reg_write_id),
+        .mem_to_reg(mem_to_reg_id),
+        .mem_write(mem_write_id),
+        .alu_src(alu_src_id),
+        .reg_dst(reg_dst_id),
+        .alu_ctrl(alu_ctrl_id),
+        .branch_eq(branch_eq_id),
+        .branch_ne(branch_ne_id),
+        .jump(jump_id),
+        .branch_gtz(branch_gtz_id), // 连接新增端口
+        .branch_lez(branch_lez_id)
+    );
+
+    // 寄存器堆 (读: ID阶段, 写: WB阶段)
+    RegisterFile u_RegFile (
+        .clk(clk),
+        .rst_n(rst_n),
+        .r_addr1(rs_id),
+        .r_addr2(rt_id),
+        .w_addr(rd_addr_wb),
+        .w_data(result_wb),
+        .w_en(reg_write_wb),
+        .r_data1(rd1_id),
+        .r_data2(rd2_id)
+    );
+
+    // 跳转/分支计算 (简单起见，Branch在ID阶段做判断以减少冲刷惩罚)
+    // 注意：这里需要解决数据冒险，简单模型下我们假设Branch的操作数已经准备好或者不转发
+    // 为了更严谨，Branch比较应该用Forwarding后的数据，这里简化处理直接用reg数据
+    wire is_gtz = ($signed(rd1_id) > 0);
+    wire is_lez = ($signed(rd1_id) <= 0);
+
+    wire branch_taken = (branch_eq_id & (rd1_id == rd2_id)) | //BEQ
+                        (branch_ne_id & (rd1_id != rd2_id)) | //BNQ
+                        (branch_gtz_id & is_gtz) | //BGTZ
+                        (branch_lez_id & is_lez);  //BLEZ
+    assign pc_src_branch = branch_taken;
+    // J 型指令的目标地址计算逻辑:PC 的高 4 位 + 26位偏移量
+    assign jump_target = {if_id_pc[31:28], instr_id[25:0], 2'b00}; 
+
+    // 冒险检测单元 (Hazard Detection Unit) - 处理 Load-Use
+    HazardDetection u_Hazard (
+        .id_ex_mem_read(mem_to_reg_ex), // 如果上一条指令是LW
+        .id_ex_rt(rt_ex),
+        .if_id_rs(rs_id),
+        .if_id_rt(rt_id),
+        .stall_out(stall_pipeline)
+    );  //如果id_ex_mem_read=1（上一条是 LW）且 id_ex_rt等于if_id_rs/if_id_rt（当前指令要用到 LW 的目标寄存器）→ 输出stall_out=1（暂停）
+
+    assign stall_PC = stall_pipeline; //暂停 PC
+    assign stall_IF_ID = stall_pipeline; //暂停 IF/ID
+    
+    // 如果分支跳转或Load-Use，需要冲刷
+    assign flush_IF_ID = pc_src_branch | jump_id; 
+    assign flush_ID_EX = stall_pipeline | pc_src_branch | jump_id;
+
+    // ID/EX 流水线寄存器
+    reg [31:0] id_ex_pc, id_ex_rd1, id_ex_rd2, id_ex_imm; // 数据类
+    reg [4:0]  id_ex_rs, id_ex_rt, id_ex_rd, id_ex_shamt;  //寄存器编号类
+    reg        id_ex_reg_wr, id_ex_mem2reg, id_ex_mem_wr, id_ex_alu_src, id_ex_reg_dst; //控制信号类
+    reg [3:0]  id_ex_alu_ctrl; //ALU控制类
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n || flush_ID_EX) begin
+            {id_ex_reg_wr, id_ex_mem2reg, id_ex_mem_wr, id_ex_alu_src, id_ex_reg_dst} <= 0;
+            id_ex_alu_ctrl <= 0;
+            {id_ex_pc, id_ex_rd1, id_ex_rd2, id_ex_imm} <= 0;
+            {id_ex_rs, id_ex_rt, id_ex_rd, id_ex_shamt} <= 0;
+        end else begin  //正常工作 → 把ID阶段的信号赋值给ID/EX寄存器
+        
+            // 传递控制信号
+            id_ex_reg_wr <= reg_write_id; id_ex_mem2reg <= mem_to_reg_id;
+            id_ex_mem_wr <= mem_write_id; id_ex_alu_src <= alu_src_id;
+            id_ex_reg_dst <= reg_dst_id;  id_ex_alu_ctrl <= alu_ctrl_id;
+            // 传递数据
+            id_ex_pc <= pc_id; id_ex_rd1 <= rd1_id; id_ex_rd2 <= rd2_id; id_ex_imm <= imm_ext_id;
+            id_ex_rs <= rs_id; id_ex_rt <= rt_id; id_ex_rd <= rd_id; id_ex_shamt <= shamt_id;
+        end
+    end
+
+    // ========================================================================
+    // 4. EX 阶段 (执行)
+    // ========================================================================
+    
+    //接收 ID/EX 寄存器的信号
+    assign rs_ex = id_ex_rs;
+    assign rt_ex = id_ex_rt;
+    assign rd_ex = id_ex_rd;
+    assign imm_ext_ex = id_ex_imm;
+    assign shamt_ex = id_ex_shamt;
+    assign reg_write_ex = id_ex_reg_wr;
+    assign mem_to_reg_ex = id_ex_mem2reg;
+    assign mem_write_ex = id_ex_mem_wr;
+
+    // 前推单元 (Forwarding Unit)
+    ForwardingUnit u_Forward (
+        .id_ex_rs(rs_ex),
+        .id_ex_rt(rt_ex),
+        .ex_mem_rd(rd_addr_mem),
+        .ex_mem_reg_write(reg_write_mem),
+        .mem_wb_rd(rd_addr_wb),
+        .mem_wb_reg_write(reg_write_wb),
+        .forward_a(forward_a),
+        .forward_b(forward_b)
+    );
+
+    // ALU 输入多路选择器 (处理前推)
+    assign alu_src_a_final = (forward_a == 2'b10) ? alu_out_mem : // 来自 EX/MEM（最新）
+                             (forward_a == 2'b01) ? result_wb   : // 来自 MEM/WB（次新）
+                             id_ex_rd1; //选原始操作数
+
+    wire [31:0] temp_b =     (forward_b == 2'b10) ? alu_out_mem :
+                             (forward_b == 2'b01) ? result_wb   :
+                             id_ex_rd2;
+    
+    assign write_data_mem_ex = temp_b; // 这是如果要写存的数据
+
+    assign alu_src_b_final = (id_ex_alu_src) ? imm_ext_ex : temp_b; //"ALU 第二个操作数来源" 信号（1 = 立即数，0 = 寄存器）
+
+    // ALU 实例
+    ALU u_ALU (
+        .src_a(alu_src_a_final),
+        .src_b(alu_src_b_final),
+        .shamt(shamt_ex),
+        .ctrl(id_ex_alu_ctrl),
+        .result(alu_out_ex)
+    );
+
+    // 目标寄存器选择 (Rd or Rt)
+    assign rd_addr_ex = (id_ex_reg_dst) ? id_ex_rd : id_ex_rt;
+
+    // EX/MEM 流水线寄存器
+    reg [31:0] ex_mem_alu_out, ex_mem_wr_data; // 32位：ALU结果、写内存数据
+    reg [4:0]  ex_mem_rd;                      // 5位：目标寄存器编号
+    reg        ex_mem_reg_wr, ex_mem_mem2reg, ex_mem_mem_wr; // 控制信号
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            {ex_mem_reg_wr, ex_mem_mem2reg, ex_mem_mem_wr} <= 0;
+            {ex_mem_alu_out, ex_mem_wr_data, ex_mem_rd} <= 0;
+        end else begin
+            ex_mem_reg_wr <= reg_write_ex; ex_mem_mem2reg <= mem_to_reg_ex;
+            ex_mem_mem_wr <= mem_write_ex;
+            ex_mem_alu_out <= alu_out_ex;  ex_mem_wr_data <= write_data_mem_ex;
+            ex_mem_rd <= rd_addr_ex;
+        end
+    end
+
+    // ========================================================================
+    // 5. MEM 阶段 (访存)
+    // ========================================================================
+
+    assign reg_write_mem = ex_mem_reg_wr;
+    assign rd_addr_mem = ex_mem_rd;
+    assign alu_out_mem = ex_mem_alu_out;
+    assign write_data_mem_final = ex_mem_wr_data;
+    assign mem_write_mem = ex_mem_mem_wr;
+
+    // 数据存储器
+    DataMemory u_DMem (
+        .clk(clk),
+        .we(mem_write_mem),
+        .addr(alu_out_mem),
+        .wr_data(write_data_mem_final),
+        .rd_data(mem_read_data)
+    );
+
+    // MEM/WB 流水线寄存器
+    reg [31:0] mem_wb_alu_out, mem_wb_mem_data; // 32位：ALU结果、内存读的数据
+    reg [4:0]  mem_wb_rd;                        // 5位：目标寄存器编号
+    reg        mem_wb_reg_wr, mem_wb_mem2reg;    // 控制信号
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            {mem_wb_reg_wr, mem_wb_mem2reg} <= 0;
+            {mem_wb_alu_out, mem_wb_mem_data, mem_wb_rd} <= 0;
+        end else begin
+            mem_wb_reg_wr <= reg_write_mem; mem_wb_mem2reg <= ex_mem_mem2reg;
+            mem_wb_alu_out <= alu_out_mem;  mem_wb_mem_data <= mem_read_data;
+            mem_wb_rd <= rd_addr_mem;
+        end
+    end
+
+    // ========================================================================
+    // 6. WB 阶段 (写回)
+    // ========================================================================
+
+    assign reg_write_wb = mem_wb_reg_wr;
+    assign rd_addr_wb = mem_wb_rd;
+    assign result_wb = (mem_wb_mem2reg) ? mem_wb_mem_data : mem_wb_alu_out;
+
+endmodule
+
+module InstructionMemory(input [31:0] addr, output reg [31:0] instr);
+    reg [31:0] memory [0:255];
+    integer i;
+    initial begin
+        for (i=0; i<256; i=i+1) memory[i] = 0;
+        
+        // --- 23条指令全覆盖测试 ---
+        // 1. 立即数运算
+//        memory[0] = 32'h2001000A; // ADDI $1, $0, 10  -> $1 = 10
+//        memory[1] = 32'h3402000F; // ORI  (0 | 15 = 15) 
+//        memory[2] = 32'h34030005; // ORI  $3, $0, 5   -> $3 = 5
+//        memory[3] = 32'h3804000F; // XORI $4, $0, 15  -> $4 = 15 (New)
+//        memory[4] = 32'h3C051234; // LUI  $5, 0x1234  -> $5 = 0x12340000
+//        memory[5] = 32'h2826000B; // SLTI $6, $1, 11  -> $6 = 1 (10 < 11) (New)
+
+//        // 2. R型运算
+//        memory[6] = 32'h00223820; // ADD $7, $1, $2   -> $7 = 25
+//        memory[7] = 32'h00224022; // SUB $8, $1, $2   -> $8 = -5 (fffffffb)
+//        memory[8] = 32'h00224824; // AND $9, $1, $2   -> $9 = 10 (1010 & 1111)
+//        memory[9] = 32'h00225025; // OR  $10, $1, $2  -> $10= 15
+//        memory[10]= 32'h00225826; // XOR $11, $1, $2  -> $11= 5
+//        memory[11]= 32'h00226027; // NOR $12, $1, $2  -> $12= ~(10|15) (New)
+//        memory[12]= 32'h0022682A; // SLT $13, $1, $2  -> $13= 1 (10 < 15)
+
+//        // 3. 移位
+//        memory[13]= 32'h00037040; // SLL $14, $3, 1   -> $14= 10
+//        memory[14]= 32'h00037842; // SRL $15, $3, 1   -> $15= 2
+//        memory[15]= 32'h00088043; // SRA $16, $8, 1   -> $16= -3 (算术右移)
+
+//        // 4. 访存
+//        memory[16]= 32'hAC010064; // SW $1, 100($0)   -> Mem[100] = 10
+//        memory[17]= 32'h8C110064; // LW $17, 100($0)  -> $17 = 10
+
+//        // 5. 分支与跳转
+//        memory[18]= 32'h10220002; // BEQ $1, $2, +2   -> 不跳 (10!=15)
+//        memory[19]= 32'h14220001; // BNE $1, $2, +1   -> 跳到 PC+4+4 = addr 84 (memory[21])
+//        memory[20]= 32'h20000000; // ADDI $0, $0, 0   -> NOP (跳过这里)
+//        // Addr 84
+//        memory[21]= 32'h1C200001; // BGTZ $1, +1      -> $1(10)>0, 跳到 addr 92 (memory[23]) (New)
+//        memory[22]= 32'h20000000; // NOP
+//        // Addr 92
+//        memory[23]= 32'h18200001; // BLEZ $1, +1      -> $1(10)<=0 False, 不跳
+//        memory[24]= 32'h0800001A; // J 26             -> Jump to memory[26] (New)
+//        memory[25]= 32'h20000000; // NOP
+//        // Addr 104 (End)
+//        memory[26]= 32'hAC110068; // SW $17, 104($0)  -> 结束标志
+        // --- 斐波那契数列生成程序 ---
+        
+        // 1. 初始化
+        memory[0] = 32'h20010001; // ADDI $1, $0, 1  (a=1)
+        memory[1] = 32'h20020001; // ADDI $2, $0, 1  (b=1)
+        memory[2] = 32'h20050000; // ADDI $5, $0, 0  (addr=0)
+        memory[3] = 32'h20040008; // ADDI $4, $0, 8  (count=8)
+
+        // 2. 存前两项 (插入NOP解决地址计算冒险)
+        memory[4] = 32'hAC010000; // SW $1, 0($5)   -> Mem[0] = 1
+        memory[5] = 32'h20A50004; // ADDI $5, $5, 4 -> addr+=4
+        memory[6] = 32'h00000000; // NOP (等待 $5 更新)
+        memory[7] = 32'h00000000; // NOP
+        
+        memory[8] = 32'hAC020000; // SW $2, 0($5)   -> Mem[4] = 1
+        memory[9] = 32'h20A50004; // ADDI $5, $5, 4 -> addr+=4
+        memory[10]= 32'h00000000; // NOP
+        memory[11]= 32'h00000000; // NOP
+
+        // 3. 循环计算 (Loop Start) - Addr 48 (0x30)
+        memory[12]= 32'h00221820; // ADD $3, $1, $2 -> c = a + b
+        memory[13]= 32'hAC030000; // SW $3, 0($5)   -> Mem[addr] = c
+        memory[14]= 32'h20A50004; // ADDI $5, $5, 4 -> addr+=4
+        
+        memory[15]= 32'h00400820; // ADD $1, $2, $0 -> a = b
+        memory[16]= 32'h00601020; // ADD $2, $3, $0 -> b = c
+        
+        memory[17]= 32'h2084FFFF; // ADDI $4, $4, -1 -> count--
+        
+        // 【关键】插入 NOP，防止多跳一次
+        memory[18]= 32'h00000000; // NOP (等待 $4 更新)
+        memory[19]= 32'h00000000; // NOP 
+
+        // 4. 跳转控制
+        // 目标: 回到 memory[12] (Addr 48)
+        // 当前 PC=80 (memory[20])
+        // Offset = (48 - 84) / 4 = -9
+        memory[20]= 32'h1C80FFF7; // BGTZ $4, -9
+        
+        memory[21]= 32'h00000000; // NOP (延迟槽)
+
+        // 5. 结束
+        // memory[22] Addr 88
+        memory[22]= 32'h08000016; // J 22 (死循环)
+        
+    end
+    always @(*) instr = memory[addr[9:2]];
+endmodule
+
+module ControlUnit(
+    input [5:0] opcode, funct,
+    output reg reg_write, mem_to_reg, mem_write, alu_src, reg_dst,
+    output reg [3:0] alu_ctrl,
+    output reg branch_eq, branch_ne, branch_gtz, branch_lez, jump
+);
+    always @(*) begin
+        // 默认全0
+        {reg_write, mem_to_reg, mem_write, alu_src, reg_dst} = 0;
+        alu_ctrl = 0;
+        {branch_eq, branch_ne, branch_gtz, branch_lez, jump} = 0;
+
+        case (opcode)
+            6'b000000: begin // R-Type
+                reg_dst = 1; reg_write = 1;
+                case (funct)
+                    6'b100000: alu_ctrl = 4'b0000; // ADD
+                    6'b100010: alu_ctrl = 4'b0001; // SUB
+                    6'b100100: alu_ctrl = 4'b0010; // AND
+                    6'b100101: alu_ctrl = 4'b0011; // OR
+                    6'b100110: alu_ctrl = 4'b0100; // XOR
+                    6'b100111: alu_ctrl = 4'b1010; // NOR (确保有这个)
+                    6'b101010: alu_ctrl = 4'b0101; // SLT
+                    6'b000000: alu_ctrl = 4'b0110; // SLL
+                    6'b000010: alu_ctrl = 4'b0111; // SRL
+                    6'b000011: alu_ctrl = 4'b1000; // SRA
+                    default:   alu_ctrl = 4'b0000;
+                endcase
+            end
+            // 立即数指令
+            6'b001000: begin alu_src = 1; reg_write = 1; alu_ctrl = 4'b0000; end // ADDI
+            6'b001100: begin alu_src = 1; reg_write = 1; alu_ctrl = 4'b0010; end // ANDI
+            6'b001101: begin alu_src = 1; reg_write = 1; alu_ctrl = 4'b0011; end // ORI
+            6'b001110: begin alu_src = 1; reg_write = 1; alu_ctrl = 4'b0100; end // XORI (必须有这个!)
+            6'b001010: begin alu_src = 1; reg_write = 1; alu_ctrl = 4'b0101; end // SLTI (必须有这个!)
+            
+            // 访存与跳转
+            6'b100011: begin alu_src = 1; mem_to_reg = 1; reg_write = 1; alu_ctrl = 4'b0000; end // LW
+            6'b101011: begin alu_src = 1; mem_write = 1; alu_ctrl = 4'b0000; end // SW
+            6'b001111: begin alu_src = 1; reg_write = 1; alu_ctrl = 4'b1001; end // LUI
+            6'b000100: begin branch_eq = 1; alu_ctrl = 4'b0001; end // BEQ
+            6'b000101: begin branch_ne = 1; alu_ctrl = 4'b0001; end // BNE
+            6'b000111: begin branch_gtz = 1; alu_ctrl = 4'b0001; end // BGTZ
+            6'b000110: begin branch_lez = 1; alu_ctrl = 4'b0001; end // BLEZ
+            6'b000010: begin jump = 1; end // J
+        endcase
+    end
+endmodule
+
+module RegisterFile(
+    input clk, rst_n,
+    input [4:0] r_addr1, r_addr2, w_addr,
+    input [31:0] w_data,
+    input w_en,
+    output [31:0] r_data1, r_data2
+);
+    reg [31:0] regs [0:31];
+    integer i;
+    initial begin
+        for(i=0; i<32; i=i+1) regs[i] = 0;
+    end
+    assign r_data1 = (r_addr1 == 0) ? 0 : regs[r_addr1];
+    assign r_data2 = (r_addr2 == 0) ? 0 : regs[r_addr2];
+    
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+             for(i=0; i<32; i=i+1) regs[i] <= 0;
+        end else if (w_en && w_addr != 0) begin
+            regs[w_addr] <= w_data;
+        end
+    end
+endmodule
+
+// 6. 冒险检测单元 (Hazard Detection)
+module HazardDetection(
+    input id_ex_mem_read,
+    input [4:0] id_ex_rt, if_id_rs, if_id_rt,
+    output reg stall_out
+);
+    always @(*) begin
+        // Load-Use Hazard: 
+        // 如果 ID/EX 阶段是 LW 指令，且目标寄存器 rt 等于当前 IF/ID 阶段的 rs 或 rt
+        if (id_ex_mem_read && ((id_ex_rt == if_id_rs) || (id_ex_rt == if_id_rt)))
+            stall_out = 1;
+        else
+            stall_out = 0;
+    end
+endmodule
+
+// 7. 前推单元 (Forwarding Unit)
+module ForwardingUnit(
+    input [4:0] id_ex_rs, id_ex_rt,
+    input [4:0] ex_mem_rd, mem_wb_rd,
+    input ex_mem_reg_write, mem_wb_reg_write,
+    output reg [1:0] forward_a, forward_b
+);
+    always @(*) begin
+        // Forward A (Source RS)
+        // 1. EX Hazard: EX/MEM 流水线寄存器的 RD == ID/EX.RS
+        if (ex_mem_reg_write && (ex_mem_rd != 0) && (ex_mem_rd == id_ex_rs))
+            forward_a = 2'b10;
+        // 2. MEM Hazard: MEM/WB 流水线寄存器的 RD == ID/EX.RS
+        else if (mem_wb_reg_write && (mem_wb_rd != 0) && (mem_wb_rd == id_ex_rs))
+            forward_a = 2'b01;
+        else
+            forward_a = 2'b00;
+
+        // Forward B (Source RT)
+        if (ex_mem_reg_write && (ex_mem_rd != 0) && (ex_mem_rd == id_ex_rt))
+            forward_b = 2'b10;
+        else if (mem_wb_reg_write && (mem_wb_rd != 0) && (mem_wb_rd == id_ex_rt))
+            forward_b = 2'b01;
+        else
+            forward_b = 2'b00;
+    end
+endmodule
+
+// 3. 数据存储器
+module DataMemory(
+    input clk, we,
+    input [31:0] addr, wr_data,
+    output reg [31:0] rd_data
+);
+    reg [31:0] dmem [0:127];
+    integer i;
+    initial begin
+        for(i=0; i<128; i=i+1) dmem[i] = 0;
+    end
+    always @(posedge clk) begin
+        if (we) dmem[addr[8:2]] <= wr_data;
+    end
+    always @(*) rd_data = dmem[addr[8:2]];
+endmodule
